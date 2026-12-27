@@ -3,6 +3,9 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from uuid import uuid4
+
+from .policies.finance import FinancePolicy
 
 
 @dataclass
@@ -37,6 +40,10 @@ SECRET_HINTS = ('password', 'secret', 'token')
 class Memory:
     def __init__(self, goal):
         self.goal = goal
+        self.run_id = uuid4().hex
+        self.policy = FinancePolicy(goal)
+        self.decisions = []
+        self.pending_action = None
         self.facts = {}
         self.secrets = set()      # values that must never appear in traces or the prompt
         self.plan = []

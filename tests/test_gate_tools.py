@@ -32,43 +32,38 @@ def test_ungrounded_value_is_blocked(mem):
     assert r['error_class'] == 'ungrounded_args'
 
 
-def test_grounded_value_passes_and_password_is_exempt(mem):
+def test_grounded_value_passes_and_password_is_blocked(mem):
     mem.plan = ['x']
     assert check_gate(REGISTRY['browser_type'], {'id': 1, 'text': 'Acme Supplies'}, mem, asker('no', [])) is None
     CTX.last_snapshot = {'elements': [{'id': 2, 'type': 'password', 'label': 'Password'}]}
-    assert check_gate(REGISTRY['browser_type'], {'id': 2, 'text': 'secret-from-creds'}, mem, asker('no', [])) is None
+    denied = check_gate(REGISTRY['browser_type'], {'id': 2, 'text': 'secret-from-creds'}, mem, asker('no', []))
+    assert denied['error_class'] == 'blocked_url'
 
 
 def test_low_confidence_fact_triggers_approval(mem):
     mem.plan = ['x']
     mem.remember('amount', '980.00', 'scan', confidence=0.5)
     log = []
-    body = json.dumps({'amount': 980.0})
-    assert check_gate(REGISTRY['http_post'], {'url': 'http://localhost:8002/api/payables', 'body': body},
-                      mem, asker('approve', log)) is None
+    args = {'id': 1, 'text': '980.00'}
+    assert check_gate(REGISTRY['browser_type'], args, mem, asker('approve', log)) is None
     assert len(log) == 1 and 'low-confidence' in log[0]
-    r = check_gate(REGISTRY['http_post'], {'url': 'http://localhost:8002/api/payables', 'body': body},
-                   mem, asker('deny', []))
-    assert r['error_class'] == 'user_denied'
+    assert check_gate(REGISTRY['browser_type'], args, mem, asker('deny', []))['error_class'] == 'user_denied'
 
 
-def test_irreversible_always_asks(mem):
+def test_unapproved_operation_is_forbidden_even_before_asking(mem):
     mem.plan = ['x']
     log = []
     args = {'url': 'http://localhost:8002/api/payables/1/mark_paid', 'body': '{}'}
     assert REGISTRY['http_post'].risk_for(args) == 'irreversible'
     r = check_gate(REGISTRY['http_post'], args, mem, asker('deny', log))
-    assert r['error_class'] == 'user_denied' and log
+    assert r['error_class'] == 'blocked_url' and not log
 
 
-def test_approve_writes_mode_asks_before_commit_button(mem):
+def test_unknown_submission_is_blocked_even_when_renamed(mem):
     mem.plan = ['x']
-    CTX.last_snapshot = {'elements': [{'id': 7, 'label': 'Save Payable'}, {'id': 8, 'label': 'Payables'}]}
-    log = []
-    check_gate(REGISTRY['browser_click'], {'id': 8}, mem, asker('approve', log), 'writes')
-    assert not log                                  # ordinary link: no question
-    check_gate(REGISTRY['browser_click'], {'id': 7}, mem, asker('approve', log), 'writes')
-    assert len(log) == 1                            # commit-style button: asks
+    CTX.last_snapshot = {'elements': [{'id': 7, 'type': 'submit', 'label': 'Proceed'}]}
+    result = check_gate(REGISTRY['browser_click'], {'id': 7}, mem, asker('approve', []), 'writes')
+    assert result['error_class'] == 'blocked_url'
 
 
 def test_url_allowlist():
@@ -89,10 +84,11 @@ def test_json_arg():
 
 
 def test_set_plan_flattens_and_enforces_read_only(mem, fake_tools):
-    out = REGISTRY['set_plan'].fn(['a'], [{'description': 'd', 'tool': 'read_store', 'args_json': '{}',
+    out = REGISTRY['set_plan'].fn(['a'], [{'description': 'd', 'tool': 'http_get',
+                                           'args_json': '{"url": "http://localhost:8002/health"}',
                                            'expect_path': 'value', 'expect_equals': 'x'}])
     assert out['criteria'] == 1
-    assert mem.criteria[0]['check'] == {'tool': 'read_store', 'args': {}}
+    assert mem.criteria[0]['check'] == {'tool': 'http_get', 'args': {'url': 'http://localhost:8002/health'}}
     assert mem.criteria[0]['expect'] == {'path': 'value', 'equals': 'x'}
     with pytest.raises(ToolInputError):
         REGISTRY['set_plan'].fn(['a'], [{'description': 'd', 'tool': 'writer', 'args_json': '{}'}])
@@ -113,13 +109,15 @@ def test_file_ask_round_trip(tmp_path):
     import threading
     import time
     from worker.asking import file_ask
-    ask = file_ask(str(tmp_path), poll=0.05)
+    ask = file_ask(str(tmp_path), poll=0.05, timeout=3)
 
     def human():
         while not (tmp_path / 'question.json').exists():
             time.sleep(0.02)
         q = json.loads((tmp_path / 'question.json').read_text())
-        (tmp_path / 'answer.json').write_text(json.dumps({'answer': q['options'][1]}))
+        from worker.asking import write_json
+        write_json(tmp_path / 'answer.json', dict(answer=q['options'][1], run_id=q['run_id'],
+                                                  question_id=q['question_id']))
     threading.Thread(target=human, daemon=True).start()
     assert ask('Which one?', ['A', 'B']) == 'B'
     assert not (tmp_path / 'question.json').exists() and not (tmp_path / 'answer.json').exists()

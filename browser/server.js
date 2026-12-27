@@ -30,6 +30,9 @@ const SNAPSHOT = () => {
       value: isField && el.type !== 'password' ? String(el.value || '').slice(0, 60) : '',
       options: tag === 'select' ? [...el.options].map(o => o.text.trim()).slice(0, 12) : undefined,
       href: el.getAttribute('href') || '',
+      form: el.type === 'submit' && el.form ? new URL(el.form.action).pathname : undefined,
+      fields: el.type === 'submit' && el.form && location.pathname === '/new'
+        ? Object.fromEntries(new FormData(el.form)) : undefined,
       disabled: !!el.disabled
     });
   });
@@ -37,7 +40,29 @@ const SNAPSHOT = () => {
            text: document.body.innerText.slice(0, 2500), elements: els };
 };
 
-let browser, page, runDir = '.', shotN = 0;
+let browser, context, page, runDir = '.', shotN = 0, approved = null;
+const vendor = new URL(process.env.VENDOR_URL || 'http://localhost:8001').origin;
+const finance = new URL(process.env.FINANCEDESK_URL || 'http://localhost:8002').origin;
+
+// Validate each request, including redirect targets and the actual form body.
+function intercept(request) {
+  const u = new URL(request.url());
+  if (request.method() === 'GET') {
+    if ((u.origin === vendor && /^\/(?:login|vendors(?:\/\d+\/(?:invoices|quotes))?)?$/.test(u.pathname)) ||
+        (u.origin === finance && /^\/(?:login|new|payables)?$/.test(u.pathname))) {
+      return request.continue();
+    }
+  } else if (request.method() === 'POST' && approved && u.href === finance + '/new') {
+    const expected = approved;
+    approved = null;
+    const entries = [...new URLSearchParams(request.postData())];
+    if (entries.length === 4 && new Set(entries.map(([k]) => k)).size === 4 &&
+        entries.every(([k, v]) => Object.hasOwn(expected.fields, k) && expected.fields[k] === v)) {
+      return request.continue({ headers: { ...request.headers(), 'x-operation-id': expected.action_id } });
+    }
+  }
+  return request.abort('blockedbyclient');
+}
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const byId = id => `[data-aid='${Number(id)}']`;
 
@@ -76,16 +101,29 @@ const route = (name, fn) => app.post('/' + name, async (req, res) => {
   }
 });
 
-route('start', async ({ run_dir }) => {
+route('start', async ({ run_dir, vendor: vp, finance: fd }) => {
+  if (vendor !== vp || finance !== fd) throw new Error('Service origins disagree with worker configuration');
   runDir = run_dir || '.';
   fs.mkdirSync(runDir, { recursive: true });
   browser = browser || await launch();
-  if (page) await page.close().catch(() => {});
-  page = await browser.newPage();
+  if (context) await context.close();
+  context = await browser.createBrowserContext();
+  page = await context.newPage();
+  approved = null;
+  await page.setRequestInterception(true);
+  page.on('request', intercept);
   await page.setViewport({ width: 1280, height: 900 });
   page.setDefaultTimeout(8000);
   page.on('dialog', d => d.dismiss().catch(() => {}));
   shotN = 0;
+  return { ok: true };
+});
+
+route('session', async ({ system, token }) => {
+  const isVendor = system === 'vendor_portal';
+  if ((!isVendor && system !== 'financedesk') || !/^[a-f0-9]{32}$/.test(token)) throw new Error('Invalid session');
+  await context.setCookie({ name: isVendor ? 'vp_session' : 'fd_session', value: token,
+    url: isVendor ? vendor : finance, httpOnly: true, path: '/' });
   return { ok: true };
 });
 
@@ -96,14 +134,20 @@ route('goto', async ({ url }) => {
 
 route('read', () => snapshot());
 
-route('click', async ({ id }) => {
+route('click', async ({ id, fields, action_id }) => {
   const h = await page.waitForSelector(byId(id), { visible: true });
-  await h.click();
-  return snapshot();
+  if (fields && /^[a-f0-9]{32}$/.test(action_id)) approved = { fields, action_id };
+  try {
+    await h.click();
+    return await snapshot();
+  } finally {
+    approved = null;
+  }
 });
 
 route('type', async ({ id, text }) => {
   const h = await page.waitForSelector(byId(id), { visible: true });
+  if (await h.evaluate(el => el.type === 'password')) throw new Error('Use scoped login');
   await h.click({ clickCount: 3 });   // select existing text so typing replaces it
   await h.type(String(text));
   return snapshot();
@@ -124,23 +168,30 @@ route('select', async ({ id, value }) => {
 route('download', async ({ id }) => {
   const h = await page.waitForSelector(byId(id), { visible: true });
   const href = await h.evaluate(a => a.href);
-  const cookies = await page.cookies();
-  const r = await fetch(href, { headers: { cookie: cookies.map(c => `${c.name}=${c.value}`).join('; ') } });
-  if (!r.ok) throw new Error('download failed: HTTP ' + r.status);
-  const file = path.join(runDir, path.basename(new URL(href).pathname));
+  const url = new URL(href);
+  const match = url.pathname.match(/^\/invoices\/(\d+)\.pdf$/);
+  if (url.origin !== vendor || !match || url.search || url.username || url.password) {
+    throw new Error('Only portal invoice downloads are permitted');
+  }
+  const session = (await context.cookies()).find(c => c.name === 'vp_session');
+  if (!session) throw new Error('Sign in first');
+  const r = await fetch(href, { redirect: 'error', headers: { cookie: 'vp_session=' + session.value } });
+  if (!r.ok || !r.headers.get('content-type')?.startsWith('application/pdf')) throw new Error('Invalid PDF response');
+  const file = path.join(runDir, path.basename(url.pathname));
   fs.writeFileSync(file, Buffer.from(await r.arrayBuffer()));
-  return { path: file };
+  return { path: file, document_id: Number(match[1]) };
 });
 
 route('close', async () => {
-  if (page) await page.close().catch(() => {});
+  if (context) await context.close();
+  context = approved = null;
   page = null;
   return { ok: true };
 });
 
 app.get('/health', (req, res) => res.json({ ok: true }));
 
-const server = app.listen(process.env.PORT || 4000, () =>
+const server = app.listen(process.env.PORT || 4000, '127.0.0.1', () =>
   console.log(`browser service on :${server.address().port}`));
 process.on('SIGINT', async () => { if (browser) await browser.close(); process.exit(0); });
 process.on('SIGTERM', async () => { if (browser) await browser.close(); process.exit(0); });

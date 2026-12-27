@@ -32,8 +32,7 @@ HINTS = {
                          'match buttons by their label or type, not by an id you remember.',
     'server_error': 'The server failed (5xx) even after automatic retries. Try the other channel '
                     '(web UI instead of API, or API instead of UI), or wait and retry once.',
-    'session_expired': 'Not logged in or session expired. Call get_credentials, log in again '
-                       '(POST /api/login for the API, or the /login form in the browser), then repeat the request.',
+    'session_expired': 'Session expired. Call login for this system and repeat safe reads only.',
     'validation_error': 'The server rejected a value. Read the message, fix the value (for example use '
                         'ISO dates YYYY-MM-DD and plain decimal amounts) and retry once.',
     'duplicate': 'The record may already exist. GET it and compare with your facts before doing anything else.',

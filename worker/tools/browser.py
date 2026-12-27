@@ -7,6 +7,8 @@ import httpx
 from .. import config
 from ..context import CTX
 from ..errors import BrowserError
+from ..gate import consume, form_fields
+from ..policies.finance import PAYABLE, normalize
 from .base import obj, tool
 from .guard import check_url
 
@@ -14,7 +16,7 @@ from .guard import check_url
 class Browser:
     def __init__(self, run_dir, base=None):
         self.base = (base or config.BROWSER_URL).rstrip('/')
-        self._call('start', run_dir=os.path.abspath(run_dir))
+        self._call('start', run_dir=os.path.abspath(run_dir), vendor=config.VENDOR_URL, finance=config.FINANCEDESK_URL)
 
     def _call(self, action, **body):
         try:
@@ -29,7 +31,8 @@ class Browser:
 
     def goto(self, url): return self._call('goto', url=url)
     def read(self): return self._call('read')
-    def click(self, id): return self._call('click', id=id)
+    def session(self, system, token): return self._call('session', system=system, token=token)
+    def click(self, id, **approval): return self._call('click', id=id, **approval)
     def type(self, id, text): return self._call('type', id=id, text=text)
     def select(self, id, value): return self._call('select', id=id, value=value)
     def download(self, id): return self._call('download', id=id)
@@ -78,7 +81,14 @@ def browser_read():
 @tool('browser_click', 'Click an element by its id from the latest snapshot.',
       obj({'id': {'type': 'integer'}}), risk='write', idempotent=False)
 def browser_click(id):
-    return present(get_browser().click(id))
+    fields = form_fields(CTX.last_snapshot, id)
+    if fields is None:
+        return present(get_browser().click(id))
+    key = consume(CTX.memory, PAYABLE, normalize(PAYABLE, fields), 'browser')
+    result = present(get_browser().click(id, fields=fields, action_id=key))
+    if 'Saved payable' in result['page_text']:
+        CTX.memory.policy.outcome = 'created'
+    return result
 
 
 @tool('browser_type', 'Type text into an input/textarea by id (replaces existing text).',
@@ -98,11 +108,14 @@ def browser_select(id, value):
 @tool('browser_download', 'Download the file behind a link element (for example an invoice PDF) into the run '
       'folder. Returns the local path to pass to read_pdf.', obj({'id': {'type': 'integer'}}))
 def browser_download(id):
-    return get_browser().download(id)
+    from pathlib import Path
+    result = get_browser().download(id)
+    CTX.memory.policy.downloads[str(Path(result['path']).resolve())] = result['document_id']
+    return result
 
 
 def _is_password_field(el_id):
-    """Typing into a password field is exempt from grounding: the secret came from get_credentials."""
+    """Password fields are handled exclusively by scoped login."""
     snap = CTX.last_snapshot or {}
     for e in snap.get('elements', []):
         if str(e.get('id')) == str(el_id):

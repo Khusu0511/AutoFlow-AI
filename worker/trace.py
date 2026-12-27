@@ -29,19 +29,25 @@ class Trace:
         self.tokens_out += o
         self.cost_usd = (self.tokens_in * config.PRICE_IN + self.tokens_out * config.PRICE_OUT) / 1e6
 
+    def redact(self, value):
+        if isinstance(value, dict):
+            return {k: self.redact(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.redact(v) for v in value]
+        if isinstance(value, str):
+            for secret in self.secrets:
+                if secret:
+                    value = value.replace(secret, '***')
+        return value
+
     def log(self, kind='tool', **kw):
         entry = {'ts': round(time.time() - self.t0, 2), 'step': self.step, 'kind': kind,
                  'cost_usd': round(self.cost_usd, 4), **kw}
+        entry = self.redact(entry)
         line = json.dumps(entry, default=str)
-        for s in self.secrets:
-            if s:
-                line = line.replace(s, '***')
         if len(line) > 4000:   # keep traces readable
             entry['result'] = str(entry.get('result'))[:1500] + '...[truncated]'
             line = json.dumps(entry, default=str)
-            for s in self.secrets:
-                if s:
-                    line = line.replace(s, '***')
         with open(self.path, 'a') as f:
             f.write(line + '\n')
         if self.on_event:

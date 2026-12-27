@@ -1,4 +1,5 @@
 import json
+import pytest
 
 from worker import agent
 from worker.llm import ScriptedLLM
@@ -10,19 +11,32 @@ def plan_call(criteria):
     return ('set_plan', {'subgoals': ['do it'], 'criteria': criteria})
 
 
-def crit(path=None, equals=None, tool='read_store'):
-    c = {'description': 'stored value', 'tool': tool, 'args_json': '{}'}
-    if equals is not None:
-        c.update(expect_path=path, expect_equals=equals)
-    return c
-
-
 def run_policy(policy, tmp_path, **kw):
     return agent.run('Write the value hello', llm=ScriptedLLM(policy), run_dir=tmp_path,
                      ask=lambda q, o=None: 'approve', **kw)
 
 
 # ----------------------------------------------------------------- verifier
+@pytest.mark.parametrize('judge_down', [False, True])
+def test_finish_without_evidence_is_inconclusive(tmp_path, judge_down):
+    class Judge(ScriptedLLM):
+        def judge(self, payload):
+            if judge_down:
+                raise RuntimeError('quota')
+            return {'pass': True, 'failures': []}
+
+    def policy():
+        yield ('finish', {'status': 'done', 'summary': 'Claimed success'})
+
+    result = agent.run('Find the latest invoice from Acme Supplies and enter it in FinanceDesk.',
+                       llm=Judge(policy), run_dir=tmp_path)
+    assert result['status'] == 'partial'
+    assert not result['verification_passed']
+    assert result['verification_status'] == 'INCONCLUSIVE'
+    assert result['verification_completed'] == 0
+    assert result['verification_reasons']
+
+
 def test_dig_and_matching():
     obs = {'body': [{'amount_cents': 425000}]}
     assert dig(obs, 'body.0.amount_cents') == 425000
@@ -41,7 +55,7 @@ def test_verifier_rejects_non_read_checks_and_flags_weak(fake_tools):
     assert verify(m, ScriptedLLM(lambda: iter(())))['weak_verification'] is True
 
 
-def test_judge_unavailable_falls_back_to_deterministic(fake_tools):
+def test_judge_unavailable_does_not_turn_echo_into_proof(fake_tools):
     class Broken:
         def judge(self, payload):
             raise RuntimeError('quota')
@@ -49,37 +63,35 @@ def test_judge_unavailable_falls_back_to_deterministic(fake_tools):
     m.criteria = [{'description': 'd', 'check': {'tool': 'echo', 'args': {'text': 'a'}},
                    'expect': {'path': 'text', 'equals': 'a'}}]
     v = verify(m, Broken())
-    assert v['pass'] and 'judge unavailable' in v['judge_note']
+    assert not v['pass'] and v['status'] == 'INCONCLUSIVE'
 
 
 # ----------------------------------------------------------------- agent loop
-def test_happy_path_is_verified_against_real_state(tmp_path, fake_tools):
+def test_generic_write_without_a_business_contract_is_unconfirmed(tmp_path, fake_tools):
     def policy():
-        yield plan_call([crit('value', 'hello')])
-        yield ('remember', {'key': 'value', 'value': 'hello', 'source': 'task', 'confidence': 1.0})
+        yield plan_call([])
         yield ('writer', {'value': 'hello'})
         yield ('finish', {'status': 'done', 'summary': 'wrote it'})
     rep = run_policy(policy, tmp_path)
-    assert rep['status'] == 'done' and rep['verification_passed'] and not rep['weak_verification']
+    assert rep['status'] == 'partial' and not rep['verification_passed']
     assert fake_tools['writes'] == ['hello']
     assert (tmp_path / 'result.json').exists() and (tmp_path / 'trace.jsonl').exists()
 
 
 def test_agent_cannot_claim_success_that_did_not_happen(tmp_path, fake_tools):
     def policy():
-        yield plan_call([crit('value', 'hello')])
-        res = yield ('finish', {'status': 'done', 'summary': 'I did it (I did not)'})
-        assert res[0]['error_class'] == 'verification_failed'
+        yield plan_call([])
+        yield ('finish', {'status': 'done', 'summary': 'I did it (I did not)'})
         yield ('remember', {'key': 'v', 'value': 'hello', 'source': 'task'})
         yield ('writer', {'value': 'hello'})
         yield ('finish', {'status': 'done', 'summary': 'now really done'})
     rep = run_policy(policy, tmp_path)
-    assert rep['status'] == 'done' and fake_tools['writes'] == ['hello']
+    assert rep['status'] == 'partial' and fake_tools['writes'] == []
 
 
 def test_persistent_false_claim_is_downgraded_to_partial(tmp_path, fake_tools):
     def policy():
-        yield plan_call([crit('value', 'hello')])
+        yield plan_call([])
         for _ in range(5):
             yield ('finish', {'status': 'done', 'summary': 'trust me'})
     rep = run_policy(policy, tmp_path)
@@ -88,7 +100,7 @@ def test_persistent_false_claim_is_downgraded_to_partial(tmp_path, fake_tools):
 
 def test_honest_blocked_is_accepted(tmp_path, fake_tools):
     def policy():
-        yield plan_call([crit('value', 'hello')])
+        yield plan_call([])
         yield ('finish', {'status': 'blocked', 'summary': 'cannot do it'})
     assert run_policy(policy, tmp_path)['status'] == 'blocked'
 
@@ -190,7 +202,7 @@ def test_secrets_never_reach_the_trace(tmp_path, fake_tools, monkeypatch):
     monkeypatch.setitem(config.CREDENTIALS, 'financedesk', ('clerk', 'sup3r-secret-pw'))
 
     def policy():
-        yield ('get_credentials', {'system': 'financedesk'})
+        yield plan_call([])
         yield ('echo', {'text': 'sup3r-secret-pw'})
         yield ('finish', {'status': 'blocked', 'summary': 'x'})
     run_policy(policy, tmp_path)

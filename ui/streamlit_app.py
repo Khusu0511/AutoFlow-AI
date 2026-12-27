@@ -14,6 +14,10 @@ from urllib.request import urlopen
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from worker.asking import write_json
+from worker.verifier import display_verdict
 
 # Set page configuration with a modern layout
 st.set_page_config(
@@ -401,7 +405,7 @@ with st.sidebar:
             "Approval Policy",
             ["auto", "writes", "all"],
             index=0,
-            help="auto: irreversible/low-confidence actions.\nwrites: commits & POSTs.\nall: every write.",
+            help="Financial submissions always require approval. auto: other irreversible/low-confidence actions.\nwrites: commits & POSTs.\nall: every write.",
         )
     with col_cfg2:
         mock = st.checkbox(
@@ -564,27 +568,26 @@ a_path = current_run_dir / "answer.json"
 if q_path.exists() and not a_path.exists():
     try:
         q_data = json.loads(q_path.read_text(encoding="utf-8"))
-        st.markdown(f"""
-        <div class="ask-box">
-            <h4 style="margin: 0 0 6px 0; color: #fbbf24; font-size: 1.05rem;">🙋 Clarification Required:</h4>
-            <div style="font-size: 1rem; font-weight: 500; color: #fef3c7;">{q_data.get('question', '')}</div>
-        </div>
-        """, unsafe_allow_html=True)
+        st.subheader("Review transaction" if q_data.get('action_id') else "Clarification required")
+        st.text(q_data.get('question', ''))
+        if q_data.get('action_id'):
+            st.json(q_data['arguments'])
+        ids = {k: q_data[k] for k in ('run_id', 'question_id')}
 
         if q_data.get("options"):
             st.markdown("**Select an option to proceed:**")
             opt_cols = st.columns(min(len(q_data["options"]), 4))
             for i, opt in enumerate(q_data["options"]):
                 with opt_cols[i % len(opt_cols)]:
-                    if st.button(f"👉 {opt}", key=f"qopt_{i}", use_container_width=True):
-                        a_path.write_text(json.dumps({"answer": opt}), encoding="utf-8")
+                    if st.button(f"👉 {opt}", key=f"qopt_{ids['question_id']}_{i}", use_container_width=True):
+                        write_json(a_path, {**ids, "answer": opt})
                         st.success(f"Selected: {opt}")
                         st.rerun()
         else:
             txt_ans = st.text_input("Type your response:", key="user_answer_input")
             if st.button("Submit Response", type="primary"):
                 if txt_ans:
-                    a_path.write_text(json.dumps({"answer": txt_ans}), encoding="utf-8")
+                    write_json(a_path, {**ids, "answer": txt_ans})
                     st.success("Response submitted!")
                     st.rerun()
     except Exception:
@@ -667,7 +670,7 @@ with col_activity:
                 """, unsafe_allow_html=True)
 
             if criteria:
-                st.markdown("#### Independent Success Criteria:")
+                st.markdown("#### Optional plan observations")
                 for c in criteria:
                     st.code(f"{c.get('description', '')} ({c.get('tool', '')})")
         else:
@@ -738,10 +741,15 @@ if result_path.exists():
         st.markdown("## 🏁 **Task Verification Report**")
 
         status_type = rep.get("status", "unknown")
-        passed = rep.get("verification_passed", False)
+        verdict = display_verdict(rep)
+        st.write("Verification", verdict)
+        if rep.get("record_id"):
+            st.write("Record", rep["record_id"], rep.get("transaction_outcome"))
+        if rep.get("verification_reasons"):
+            st.write("Review required", rep["verification_reasons"])
         summary_text = rep.get("summary", "")
 
-        if status_type == "done" and passed:
+        if status_type == "done" and verdict == "VERIFIED":
             st.success(f"### ✅ **SUCCESS**: {summary_text}")
         elif status_type == "done":
             st.warning(f"### ⚠️ **COMPLETED (Verification Unconfirmed)**: {summary_text}")
@@ -759,8 +767,9 @@ if result_path.exists():
                 elif match is False:
                     v_pill = "🔴 **FAIL**"
                 else:
-                    v_pill = "🟡 **JUDGE EVALUATED**"
-                st.markdown(f"- {v_pill}: `{v.get('criterion', '')}` → *{v.get('observed', '')}*")
+                    v_pill = "🟡 **UNCONFIRMED**"
+                st.markdown(f"- {v_pill} · `{v.get('criterion', '')}`")
+                st.text(f"Expected {v.get('expected', 'unspecified')}    Observed {v.get('observed', '')}")
 
     except Exception as e:
         st.error(f"Error reading result.json: {e}")

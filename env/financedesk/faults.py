@@ -44,6 +44,8 @@ def install(app, sessions):
                 return JSONResponse({'detail': 'injected failure'}, status_code=500)
             if not path.endswith('/api/login'):
                 STATE['calls'] += 1
+                if STATE['calls'] == f.get('fail_at'):
+                    return JSONResponse({'detail': 'deterministic failure'}, status_code=500)
                 n = f.get('expire_after')
                 if n and STATE['calls'] == int(n):
                     sessions.clear()

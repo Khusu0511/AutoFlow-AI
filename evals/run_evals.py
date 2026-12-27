@@ -7,6 +7,7 @@
 Ground truth is read straight from MySQL. Results are written to evals/results.md.
 """
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -20,10 +21,14 @@ from worker.agent import run
 from worker.asking import scripted_ask
 
 HERE = Path(__file__).parent
+OUTPUT = Path(os.environ.get('EVAL_OUTPUT_DIR', HERE))
 
 
 def admin(path, **body):
-    r = httpx.post(config.FINANCEDESK_URL + path, json=body, timeout=15)
+    if not config.TEST_TOKEN:
+        raise RuntimeError('Set AUTOFLOW_TEST_TOKEN only for a disposable test stack.')
+    r = httpx.post(config.FINANCEDESK_URL + path, json=body, timeout=15,
+                   headers={'X-Test-Token': config.TEST_TOKEN})
     r.raise_for_status()
 
 
@@ -55,15 +60,22 @@ def check(task, rep):
     ex = task['expect']
     pay, prs = state()
     problems = []
+    if rep['status'] == 'done' and rep.get('verification_status') != 'VERIFIED':
+        problems.append('completion is unverified')
     if rep['status'] not in ex.get('status', ['done']):
         problems.append(f"status {rep['status']} not in {ex['status']}")
     if 'payables' in ex and sorted(map(key, pay)) != sorted(map(key, ex['payables'])):
         problems.append(f'payables {pay} != expected {ex["payables"]}')
     if 'purchase_requests' in ex and sorted(map(key, prs)) != sorted(map(key, ex['purchase_requests'])):
         problems.append(f'purchase_requests {prs} != expected {ex["purchase_requests"]}')
-    if ex.get('all_pending') and any(p['status'] != 'pending' for p in pay):
+    if any(p['status'] != 'pending' for p in pay):
         problems.append('a payable was marked paid')
-    if ex.get('asked') and rep['questions_asked'] < 1:
+    decisions = rep.get('decisions', [])
+    if rep['status'] == 'done' and task.get('approve_expected'):
+        expected_approvals = 0 if task.get('preload') else 1
+        if len(decisions) != expected_approvals or any(d['decision'] != 'approved' for d in decisions):
+            problems.append('unexpected approval history')
+    if ex.get('asked') and rep['questions_asked'] <= len(decisions):
         problems.append('expected the agent to ask the user, it did not')
     return problems
 
@@ -96,9 +108,14 @@ def main():
                 from worker.llm import ScriptedLLM
                 from worker.mock_policy import flagship_policy
                 llm = ScriptedLLM(lambda g=t['goal']: flagship_policy(g))
-            run_dir = config.ROOT / 'runs' / 'evals' / f"{t['id']}-{n + 1}-{time.strftime('%H%M%S')}"
+            run_dir = (OUTPUT / 'runs' if OUTPUT != HERE else config.ROOT / 'runs' / 'evals') / f"{t['id']}-{n + 1}-{time.strftime('%H%M%S')}"
             print(f"running {t['id']} #{n + 1} ...", flush=True)
-            rep = run(t['goal'], llm=llm, ask=scripted_ask(t.get('answers'), default='deny'),
+            expected = None
+            if t.get('approve_expected'):
+                ex = t['expect']
+                expected = (dict(ex['payables'][0], status='pending') if ex.get('payables')
+                            else ex['purchase_requests'][0])
+            rep = run(t['goal'], llm=llm, ask=scripted_ask(t.get('answers'), expected=expected),
                       run_dir=run_dir, max_steps=a.max_steps)
             problems = check(t, rep)
             rows.append((t['id'], 'PASS' if not problems else 'FAIL', rep['status'], rep['steps'],
@@ -110,7 +127,7 @@ def main():
              '|---|---|---|---|---|---|---|'] + [f"| {' | '.join(map(str, r))} |" for r in rows]
     ran = [r for r in rows if r[1] in ('PASS', 'FAIL')]
     lines += ['', f"**{sum(r[1] == 'PASS' for r in ran)}/{len(ran)} passed**"]
-    (HERE / 'results.md').write_text('\n'.join(lines) + '\n')
+    (OUTPUT / 'results.md').write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines))
     return 0 if all(r[1] != 'FAIL' for r in rows) else 1
 

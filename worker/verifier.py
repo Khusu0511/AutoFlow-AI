@@ -1,8 +1,6 @@
-"""Independent verification. Runs the plan's read-only checks against the live systems, then asks a judge
-that sees only goal + facts + observed evidence (never the worker's chat history)."""
-from .errors import classify
+"""Verify against application-owned checks. Model-selected observations never count as proof."""
 from .memory import same_value
-from .tools.base import REGISTRY
+from .policies import ledger
 
 
 def dig(obj, path):
@@ -18,7 +16,7 @@ def dig(obj, path):
 
 
 def deterministic_match(observed, expect):
-    """True/False when an exact expectation exists, None when the criterion is left to the judge."""
+    """Compatibility helper for optional plan observations, never used for financial equality."""
     if not expect or 'equals' not in expect:
         return None
     try:
@@ -28,39 +26,73 @@ def deterministic_match(observed, expect):
     return same_value(got, expect['equals'])
 
 
-def verify(mem, llm, trace=None):
-    evidence = []
-    for c in mem.criteria:
-        chk = c.get('check', {})
-        t = REGISTRY.get(chk.get('tool'))
-        if t is None or t.risk_for(chk.get('args', {})) != 'read':
-            evidence.append({'criterion': c.get('description'), 'observed': 'invalid check', 'match': False})
-            continue
-        try:
-            observed = t.fn(**chk.get('args', {}))
-        except Exception as e:   # a failing check is evidence too
-            observed = {'error': f'{classify(e)}: {e}'}
-            evidence.append({'criterion': c.get('description'), 'observed': observed, 'match': False})
-            continue
-        evidence.append({'criterion': c.get('description'), 'observed': observed,
-                         'match': deterministic_match(observed, c.get('expect'))})
+def verify(mem, llm=None, trace=None):
+    policy = mem.policy
+    evidence, reasons = [], []
+    required = len(policy.fields) + 2 if policy.fields else 0
+    if policy.submitted:
+        required += 1
 
-    payload = {'goal': mem.goal, 'facts': mem.facts_dict(), 'evidence': evidence}
-    judge_note = None
-    try:
-        verdict = llm.judge(payload)
-        judge_pass, failures = bool(verdict.get('pass')), list(verdict.get('failures', []))
-    except Exception as e:   # judge unavailable: fall back to deterministic checks only, and say so
-        judge_pass, failures, judge_note = True, [], f'judge unavailable ({e}); deterministic checks only'
+    def check(name, expected, actual, match):
+        evidence.append(dict(criterion=name, expected=expected, observed=actual, match=match))
+        if match is not True:
+            reasons.append(('missing_' if match is None else 'mismatch_') + name)
 
-    for e in evidence:
-        if e['match'] is False:
-            failures.append(f"check failed: {e['criterion']}")
-    passed = judge_pass and all(e['match'] is not False for e in evidence)
-    weak = not any(e['match'] is not None for e in evidence)
-    result = {'pass': passed, 'failures': failures, 'evidence': evidence,
-              'live_checks': len(evidence), 'exact_checks': sum(e['match'] is not None for e in evidence),
-              'weak_verification': weak, 'judge_note': judge_note}
+    if not required:
+        reasons.append('unsupported_goal')
+    elif not policy.evidence or set(policy.expected) != set(policy.fields):
+        reasons.append('missing_source')
+    else:
+        for _ in range(2):
+            try:
+                rows = ledger.read_rows(policy)
+                break
+            except Exception:
+                rows = None
+        if rows is None:
+            reasons.append('ledger_unavailable')
+        else:
+            check('record_count', 1, len(rows), len(rows) == 1)
+            if len(rows) == 1:
+                row = rows[0]
+                rid = row.get('id')
+                valid = type(rid) is int and rid > 0 and policy.record_id in (None, rid)
+                check('id', policy.record_id or 'positive record ID', rid, valid if rid is not None else None)
+                if policy.submitted:
+                    key = row.get('idempotency_key')
+                    check('operation_id', policy.operation_id, key,
+                          None if key is None else key == policy.operation_id)
+                for name in policy.fields:
+                    actual, expected = row.get(name), policy.expected[name]
+                    check(name, expected, actual, None if actual is None else
+                          type(actual) is type(expected) and actual == expected)
+                if not reasons:
+                    policy.record_id = rid
+                    if not policy.outcome:
+                        policy.outcome = 'reconciled' if policy.submitted else 'already_present'
+
+    completed = sum(e['match'] is not None for e in evidence)
+    if any(e['match'] is False for e in evidence):
+        status = 'FAILED'
+        policy.stopped = True
+    elif reasons or not required or completed != required or policy.stopped:
+        status = 'INCONCLUSIVE'
+    else:
+        status = 'VERIFIED'
+    if policy.stopped and not reasons:
+        reasons.append('review_required')
+    result = {'status': status, 'pass': status == 'VERIFIED', 'failures': reasons,
+              'reason_codes': reasons, 'evidence': evidence, 'required_checks': required,
+              'completed_checks': completed, 'live_checks': len(evidence), 'exact_checks': completed,
+              'weak_verification': status == 'INCONCLUSIVE', 'judge_note': None}
     if trace:
-        trace.log('verify', result={k: result[k] for k in ('pass', 'failures', 'live_checks', 'exact_checks')})
+        trace.log('verify', result={k: v for k, v in result.items() if k != 'evidence'})
     return result
+
+
+def display_verdict(report):
+    """Do not upgrade a historical boolean flag into a trusted verdict."""
+    status = report.get('verification_status')
+    if status == 'VERIFIED' and (report.get('weak_verification') or not report.get('verification_passed')):
+        return 'INCONCLUSIVE'
+    return status if status in ('VERIFIED', 'FAILED', 'INCONCLUSIVE') else 'UNCONFIRMED'

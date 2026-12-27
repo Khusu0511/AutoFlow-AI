@@ -13,6 +13,7 @@ TABLES = {
           due_date DATE NOT NULL,
           status VARCHAR(20) NOT NULL DEFAULT 'pending',
           idempotency_key VARCHAR(80) UNIQUE,
+          UNIQUE KEY uq_vendor_invoice (vendor, invoice_no),
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )""",
     'purchase_requests': """
@@ -43,8 +44,16 @@ def init_schema():
     cur = c.cursor()
     for ddl in TABLES.values():
         cur.execute(ddl)
-    c.commit()
-    c.close()
+    try:
+        cur.execute("SHOW INDEX FROM payables WHERE Key_name = 'uq_vendor_invoice'")
+        if not cur.fetchall():
+            cur.execute('SELECT 1 FROM payables GROUP BY vendor, invoice_no HAVING COUNT(*) > 1 LIMIT 1')
+            if cur.fetchone():
+                raise RuntimeError('Duplicate vendor/invoice pairs. Resolve duplicates before migration.')
+            cur.execute('ALTER TABLE payables ADD UNIQUE KEY uq_vendor_invoice (vendor, invoice_no)')
+        c.commit()
+    finally:
+        c.close()
 
 
 def reset():
