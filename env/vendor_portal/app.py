@@ -3,6 +3,7 @@ Data comes from env/data/vendors.json (created by `python -m env.seed`).
 Run: uvicorn env.vendor_portal.app:app --port 8001"""
 import asyncio
 import json
+import os
 import secrets
 from pathlib import Path
 from typing import Optional
@@ -14,7 +15,7 @@ from fastapi.templating import Jinja2Templates
 from worker import config
 
 HERE = Path(__file__).parent
-DATA = HERE.parent / 'data'
+DATA = Path(os.environ.get('VENDOR_DATA_DIR', HERE.parent / 'data'))
 PAGE_SIZE = 5
 SLOW_VENDOR_ID = 2          # trap: this vendor's invoice list takes 2 seconds to load
 
@@ -64,6 +65,14 @@ def home(_=Depends(require_login)):
 @app.get('/vendors', response_class=HTMLResponse)
 def vendors(request: Request, _=Depends(require_login)):
     return templates.TemplateResponse(request, 'vendors.html', {'vendors': load()})
+
+
+@app.get('/api/source-index')
+def source_index(_=Depends(require_login)):
+    """Return all source identities without exposing invoice amounts."""
+    return [{'name': vendor['name'], 'quotes': vendor['quotes'],
+             'invoices': [{k: inv[k] for k in ('id', 'no', 'date')} for inv in vendor['invoices']]}
+            for vendor in load()]
 
 
 def _vendor(vid):

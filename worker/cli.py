@@ -30,7 +30,7 @@ def main(argv=None):
     ap.add_argument('--max-steps', type=int, default=40)
     ap.add_argument('--max-cost', type=float, default=1.0, help='USD cap')
     ap.add_argument('--approve', choices=['auto', 'writes', 'all'], default='auto',
-                    help='ask before commit-style actions (writes) or before every write (all)')
+                    help='financial commits always require approval. Use all for every write.')
     ap.add_argument('--ui', action='store_true', help='ask via question.json/answer.json (Streamlit UI)')
     ap.add_argument('--mock', action='store_true',
                     help='offline plumbing demo: scripted policy instead of the model (no API key needed)')
@@ -57,13 +57,16 @@ def main(argv=None):
     rep = run(a.goal, llm=llm, ask=ask, run_dir=run_dir, max_steps=a.max_steps, max_cost=a.max_cost,
               approval_mode=a.approve, on_event=print_event)
     print('\n=== RESULT ===')
-    print(f"status: {rep['status']}   verified: {rep['verification_passed']}   steps: {rep['steps']}   "
+    print(f"status: {rep['status']}   verification: {rep['verification_status'] or 'UNCONFIRMED'}   steps: {rep['steps']}   "
           f"retries: {rep['retries']}   cost: ${rep['cost_usd']}")
     print(rep['summary'])
     for v in rep['verified']:
-        print(f"  [{'x' if v['match'] else ('?' if v['match'] is None else ' ')}] {v['criterion']}")
+        print(f"  [{'x' if v['match'] else ('?' if v['match'] is None else ' ')}] {v['criterion']}  "
+              f"expected={v['expected']}  stored={v['observed']}")
     print('evidence:', *rep['evidence'], sep='\n  ')
-    return 0 if rep['status'] == 'done' else 1
+    if rep['record_id']:
+        print(f"record: {rep['record_id']} ({rep['transaction_outcome']})")
+    return 0 if rep['status'] == 'done' and rep['verification_passed'] else 1
 
 
 if __name__ == '__main__':

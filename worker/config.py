@@ -43,7 +43,13 @@ DB = dict(
     database=env('DB_NAME', 'financedesk'),
 )
 
+# A distinct account with SELECT on the two business tables only.
+VERIFIER_DB = dict(DB, user=env('VERIFIER_DB_USER', 'autoflow_verifier'),
+                   password=env('VERIFIER_DB_PASSWORD'))
+
 CREDENTIALS = {
     'vendor_portal': (env('VENDOR_USER', 'ap@company.test'), env('VENDOR_PASSWORD', 'vendor-pass')),
     'financedesk': (env('FINANCEDESK_USER', 'clerk'), env('FINANCEDESK_PASSWORD', 'desk-pass')),
 }
+
+TEST_TOKEN = env('AUTOFLOW_TEST_TOKEN')

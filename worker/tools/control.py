@@ -1,5 +1,5 @@
-"""Control tools: planning, memory, asking the user, credentials, and the finish request."""
-from .. import config
+"""Control tools: planning, memory, asking the user, and the finish request."""
+from .guard import check_url
 from ..context import CTX
 from ..errors import ToolInputError
 from .base import REGISTRY, json_arg, obj, tool
@@ -19,7 +19,7 @@ CRITERION = {
 }
 
 
-@tool('set_plan', 'Record or replace your plan: 2-6 subgoals plus success criteria, each a read-only check '
+@tool('set_plan', 'Record or replace your plan: 2-6 subgoals plus optional http_get observations '
       'against the real system. Call this FIRST; call again to replan.',
       obj({'subgoals': {'type': 'array', 'items': {'type': 'string'}},
            'criteria': {'type': 'array', 'items': CRITERION}}))
@@ -31,8 +31,9 @@ def set_plan(subgoals, criteria):
         if t is None:
             raise ToolInputError(f'criterion uses unknown tool: {name}')
         args = json_arg(c.get('args_json', c.get('args')), 'args_json')
-        if t.risk_for(args) != 'read':
-            raise ToolInputError(f'criterion checks must be read-only; {name} with these args is not')
+        if name != 'http_get' or not isinstance(args, dict) or set(args) != {'url'}:
+            raise ToolInputError('Optional observations must use http_get with one URL.')
+        check_url(args['url'])
         item = {'description': c.get('description', ''), 'check': {'tool': name, 'args': args}}
         if c.get('expect_equals') not in (None, ''):
             item['expect'] = {'path': c.get('expect_path', ''), 'equals': c['expect_equals']}
@@ -57,17 +58,6 @@ def remember(key, value, source, confidence=0.9):
           required=['question']))
 def ask_user(question, options=None):
     return {'answer': CTX.ask(question, options)}
-
-
-@tool('get_credentials', 'Get the login for a company system: vendor_portal or financedesk.',
-      obj({'system': {'type': 'string', 'enum': ['vendor_portal', 'financedesk']}}))
-def get_credentials(system):
-    if system not in config.CREDENTIALS:
-        raise ToolInputError(f'unknown system: {system}')
-    user, pw = config.CREDENTIALS[system]
-    CTX.memory.remember(f'{system}_username', user, 'get_credentials', 1.0)
-    CTX.memory.remember(f'{system}_password', pw, 'get_credentials', 1.0, secret=True)
-    return {'username': user, 'password': pw}
 
 
 @tool('finish', "Declare the task finished. Your claim is independently verified against the real system. "

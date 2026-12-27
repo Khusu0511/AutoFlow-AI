@@ -54,10 +54,7 @@ def call(name, inp):
 
 
 def fd_login():
-    creds = (yield from call('get_credentials', {'system': 'financedesk'}))['data']
-    return (yield from call('http_post', {'url': f'{config.FINANCEDESK_URL}/api/login',
-                                          'body': json.dumps({'username': creds['username'],
-                                                              'password': creds['password']})}))
+    return (yield from call('login', {'system': 'financedesk'}))
 
 
 def fd_get(url):
@@ -75,15 +72,6 @@ def fd_get(url):
     raise RuntimeError('GET kept failing')
 
 
-def web_login(system, url, user_label, submit_label='Sign in'):
-    creds = (yield from call('get_credentials', {'system': system}))['data']
-    snap = (yield from call('browser_goto', {'url': url}))['data']
-    els = parse_elements(snap['elements'])
-    yield from call('browser_type', {'id': find(els, user_label)['id'], 'text': creds['username']})
-    yield from call('browser_type', {'id': find(els, type_='password')['id'], 'text': creds['password']})
-    return (yield from call('browser_click', {'id': find(els, submit_label)['id']}))
-
-
 def flagship_policy(goal):
     m = re.search(r'from (?:the )?([A-Z][A-Za-z ]+?)(?: and| to|,|\.|$)', goal)
     vendor = m.group(1).strip() if m else 'Acme Supplies'
@@ -97,7 +85,12 @@ def flagship_policy(goal):
                       'args_json': json.dumps({'url': f'{fd}/api/payables?vendor={vendor}'})}]})
 
     # 1. Vendor Portal: find the vendor's invoices
-    yield from web_login('vendor_portal', f'{vp}/login', 'Email')
+    auth = yield from call('login', {'system': 'vendor_portal'})
+    selected = auth.get('data', {}).get('selection') or {}
+    if not selected.get('invoice_no'):
+        yield ('finish', {'status': 'blocked', 'summary': 'No confirmed invoice available.'})
+        return
+    vendor = selected['vendor']
     page = (yield from call('browser_goto', {'url': f'{vp}/vendors'}))['data']
     names = [ln.split('\t')[0] for ln in page['page_text'].splitlines() if 'View invoices' in ln]
     links = [e for e in parse_elements(page['elements']) if e['label'] == 'View invoices']
@@ -113,14 +106,7 @@ def flagship_policy(goal):
                 rows.append((cells[1], cells[0], url))
         nxt = [e for e in parse_elements(page['elements']) if e['label'] == 'Next page']
         url = vp + nxt[0]['href'] if nxt else None
-    newest = max(r[0] for r in rows)
-    latest = [r for r in rows if r[0] == newest]
-    if len(latest) > 1:
-        answer = yield from call('ask_user', {'question': f'{len(latest)} {vendor} invoices share the latest date '
-                                              f'{newest}. Which one?', 'options': [r[1] for r in latest]})
-        chosen = next(r for r in latest if r[1] == answer['data']['answer'])
-    else:
-        chosen = latest[0]
+    chosen = next(r for r in rows if r[1] == selected['invoice_no'])
 
     # 3. download and read the PDF
     page = (yield from call('browser_goto', {'url': chosen[2]}))['data']
@@ -137,7 +123,7 @@ def flagship_policy(goal):
         yield from call('remember', {'key': k, 'value': v, 'source': src, 'confidence': conf})
 
     # 4. replan with exact, checkable criteria
-    cents = int(round(float(amount.replace(',', '')) * 100))
+    cents = doc['fields']['amount_due']['value']
     yield from call('set_plan', {
         'subgoals': ['Check FinanceDesk for an existing record', 'Enter the payable through the web form',
                      'Verify the stored record'],
@@ -151,25 +137,18 @@ def flagship_policy(goal):
 
     # 5. already entered?
     yield from fd_login()
-    existing = yield from fd_get(f'{fd}/api/payables?invoice_no={inv_no}')
+    existing = yield from fd_get(f'{fd}/api/payables?invoice_no={inv_no}&vendor={vendor}')
     if existing:
         yield ('finish', {'status': 'done', 'summary': f'{inv_no} was already in FinanceDesk; nothing to enter.'})
         return
 
     # 6. enter it through the web UI
-    yield from web_login('financedesk', f'{fd}/login', 'Username')
     page = (yield from call('browser_goto', {'url': f'{fd}/new'}))['data']
     els = parse_elements(page['elements'])
     for label, value in (('Vendor', vendor), ('Invoice number', inv_no), ('Amount', amount), ('Due date', due)):
         yield from call('browser_type', {'id': find(els, label)['id'], 'text': value})
     saved = yield from call('browser_click', {'id': find(els, type_='submit')['id']})
-    ok_text = 'Saved payable' in (saved.get('data') or {}).get('page_text', '')
-
-    # 7. finish; if verification bounces (for example the session expired), log in again and retry
-    res = yield ('finish', {'status': 'done' if ok_text else 'partial',
-                            'summary': f'Entered {inv_no} for {vendor}: amount due {amount}, due {due}.'})
-    for _ in range(2):
-        if res and res[0].get('error_class') == 'verification_failed':
-            yield from fd_login()
-            res = yield ('finish', {'status': 'done', 'summary': f'Entered {inv_no} for {vendor}: '
-                                    f'amount due {amount}, due {due}.'})
+    ok = saved['ok'] and (saved['data'].get('reconciled') or 'Saved payable' in saved['data']['page_text'])
+    yield ('finish', {'status': 'done' if ok else 'partial',
+                      'summary': (f'Entered {inv_no} for {vendor}: amount due {amount}, due {due}.'
+                                  if ok else 'Submission unconfirmed or declined. Review the report.')})
